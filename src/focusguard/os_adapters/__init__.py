@@ -1,0 +1,1 @@
+"""OS adapter module package."""

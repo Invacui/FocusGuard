@@ -1,0 +1,15 @@
+---
+description: FocusGuard Python coding standards
+globs:
+  - "src/focusguard/**/*.py"
+alwaysApply: true
+---
+
+- Every class and function must include a docstring directly under declaration.
+- Every function and method must include a concise intent comment above it.
+- Add short reason-focused comments above non-trivial logic blocks.
+- Any feature change must update one file in `tickets/` and one file in `md/`.
+- Platform-specific code must remain under `src/focusguard/os_adapters/`.
+- Keep core enforcement logic idempotent and safe to rerun each cycle.
+- Hosts file updates must use managed markers and atomic write strategy.
+- Do not hardcode secrets or plaintext credentials.
