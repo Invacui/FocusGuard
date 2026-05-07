@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import time
 
+import psutil
+
 from focusguard.blocking.hosts_blocker import apply_hosts_block
 from focusguard.blocking.process_blocker import kill_blocked_processes
 from focusguard.db.repository import FocusRepository
@@ -29,6 +31,23 @@ class FocusGuardEngine:
         if not should_block:
             self.logger.info("Outside configured block schedule; enforcement skipped.")
             return
+
+        # Snapshot some running processes for AI Guard history (best-effort).
+        try:
+            seen: set[str] = set()
+            for proc in psutil.process_iter(["name", "pid"]):
+                name = (proc.info.get("name") or "").strip()
+                if not name:
+                    continue
+                key = name.lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                self.repository.append_process_history(name, int(proc.info.get("pid") or 0) or None)
+                if len(seen) >= 60:
+                    break
+        except Exception:  # noqa: BLE001
+            pass
 
         apps = self.repository.get_active_apps()
         sites = self.repository.get_active_sites()

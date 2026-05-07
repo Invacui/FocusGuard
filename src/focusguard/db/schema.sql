@@ -46,6 +46,23 @@ CREATE TABLE IF NOT EXISTS block_schedules (
   is_active INTEGER DEFAULT 1
 );
 
+CREATE TABLE IF NOT EXISTS ai_guard_state (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  enabled INTEGER DEFAULT 0,
+  provider TEXT,
+  model TEXT,
+  api_key_encrypted BLOB,
+  blocked_categories_csv TEXT,
+  last_ai_run_ts DATETIME
+);
+
+CREATE TABLE IF NOT EXISTS process_history (
+  id INTEGER PRIMARY KEY,
+  timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+  process_name TEXT NOT NULL,
+  pid INTEGER
+);
+
 CREATE TABLE IF NOT EXISTS logs (
   id INTEGER PRIMARY KEY,
   event TEXT NOT NULL,

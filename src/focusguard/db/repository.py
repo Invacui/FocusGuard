@@ -7,6 +7,19 @@ from pathlib import Path
 from typing import Iterable
 
 from focusguard.security.auth import hash_pat, hash_password, new_salt, verify_password
+import json
+
+
+def _csv_join(items: Iterable[str]) -> str:
+    """Join string items into stable CSV representation."""
+    return ",".join(sorted({x.strip() for x in items if x.strip()}))
+
+
+def _csv_split(value: str | None) -> list[str]:
+    """Split CSV string into list of strings."""
+    if not value:
+        return []
+    return [x.strip() for x in value.split(",") if x.strip()]
 
 class FocusRepository:
     """Repository abstraction over FocusGuard SQLite database."""
@@ -24,7 +37,15 @@ class FocusRepository:
         sql = self.schema_path.read_text(encoding="utf-8")
         with sqlite3.connect(self.db_path) as conn:
             conn.executescript(sql)
+            # Lightweight migrations for existing DBs created with older schema.sql.
+            self._migrate(conn)
             conn.commit()
+
+    def _migrate(self, conn: sqlite3.Connection) -> None:
+        """Apply best-effort schema migrations."""
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(ai_guard_state)").fetchall()}
+        if "model" not in cols:
+            conn.execute("ALTER TABLE ai_guard_state ADD COLUMN model TEXT")
 
     # Return active blocked process names.
     def get_active_apps(self) -> list[str]:
@@ -273,4 +294,172 @@ class FocusRepository:
             conn.execute("DELETE FROM logs")
             conn.execute("DELETE FROM users")
             conn.execute("DELETE FROM app_state")
+            conn.execute("DELETE FROM ai_guard_state")
+            conn.execute("DELETE FROM process_history")
             conn.commit()
+
+    # Read AI Guard config state.
+    def get_ai_guard_state(self) -> dict[str, object]:
+        """Return AI Guard state including encrypted key blob."""
+        with sqlite3.connect(self.db_path) as conn:
+            row = conn.execute(
+                """
+                SELECT enabled, provider, model, api_key_encrypted, blocked_categories_csv, last_ai_run_ts
+                FROM ai_guard_state
+                WHERE id = 1
+                """
+            ).fetchone()
+        if not row:
+            return {
+                "enabled": False,
+                "provider": None,
+                "model": None,
+                "api_key_encrypted": None,
+                "blocked_categories": [],
+                "last_ai_run_ts": None,
+            }
+        enabled, provider, model, key_blob, cats_csv, last_ts = row
+        return {
+            "enabled": bool(int(enabled or 0)),
+            "provider": str(provider) if provider is not None else None,
+            "model": str(model) if model is not None else None,
+            "api_key_encrypted": key_blob,
+            "blocked_categories": _csv_split(str(cats_csv) if cats_csv is not None else None),
+            "last_ai_run_ts": str(last_ts) if last_ts is not None else None,
+        }
+
+    # Persist AI Guard config state.
+    def set_ai_guard_state(
+        self,
+        enabled: bool,
+        provider: str | None,
+        model: str | None,
+        api_key_encrypted: bytes | None,
+        blocked_categories: list[str] | None = None,
+    ) -> None:
+        """Upsert AI Guard state values."""
+        cats_csv = _csv_join(blocked_categories or [])
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO ai_guard_state(id, enabled, provider, model, api_key_encrypted, blocked_categories_csv, last_ai_run_ts)
+                VALUES (1, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(id) DO UPDATE SET
+                  enabled = excluded.enabled,
+                  provider = excluded.provider,
+                  model = excluded.model,
+                  api_key_encrypted = excluded.api_key_encrypted,
+                  blocked_categories_csv = excluded.blocked_categories_csv,
+                  last_ai_run_ts = CURRENT_TIMESTAMP
+                """,
+                (1 if enabled else 0, provider, model, api_key_encrypted, cats_csv),
+            )
+            conn.commit()
+
+    # Append one process snapshot entry.
+    def append_process_history(self, process_name: str, pid: int | None = None) -> None:
+        """Insert one process history row."""
+        name = process_name.strip()
+        if not name:
+            return
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "INSERT INTO process_history(process_name, pid) VALUES (?, ?)",
+                (name, pid),
+            )
+            conn.commit()
+
+    # Read latest process history.
+    def latest_process_history(self, limit: int = 200) -> list[tuple[str, str, int | None]]:
+        """Return recent process history as (timestamp, name, pid)."""
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                "SELECT timestamp, process_name, pid FROM process_history ORDER BY id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [(str(r[0]), str(r[1]), int(r[2]) if r[2] is not None else None) for r in rows]
+
+    def processes_seen_last_hours(self, hours: int = 24, limit: int = 500) -> list[str]:
+        """Return distinct process names seen in last N hours."""
+        hrs = max(1, int(hours))
+        lim = max(1, int(limit))
+        with sqlite3.connect(self.db_path) as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT process_name
+                FROM process_history
+                WHERE timestamp >= datetime('now', ?)
+                ORDER BY process_name COLLATE NOCASE ASC
+                LIMIT ?
+                """,
+                (f"-{hrs} hours", lim),
+            ).fetchall()
+        return [str(r[0]) for r in rows if r and r[0] is not None]
+
+    # Export full configuration as JSON-compatible dict (excludes AI key).
+    def export_config(self) -> dict[str, object]:
+        """Return exportable config including AI categories and provider, excluding secrets."""
+        ai = self.get_ai_guard_state()
+        ai_export = {
+            "enabled": bool(ai.get("enabled")),
+            "provider": ai.get("provider"),
+            "model": ai.get("model"),
+            "blocked_categories": ai.get("blocked_categories") or [],
+        }
+        return {
+            "apps": self.get_active_apps(),
+            "sites": self.get_active_sites(),
+            "keywords": self.get_active_keywords(),
+            "block_schedules": self.get_block_schedules(),
+            "ai_guard": ai_export,
+        }
+
+    # Import configuration from JSON-compatible dict.
+    def import_config(self, payload: dict[str, object]) -> None:
+        """Import config and overwrite current rules/schedules (keeps users, excludes keys)."""
+        apps = payload.get("apps") if isinstance(payload.get("apps"), list) else []
+        sites = payload.get("sites") if isinstance(payload.get("sites"), list) else []
+        keywords = payload.get("keywords") if isinstance(payload.get("keywords"), list) else []
+        block_schedules = payload.get("block_schedules") if isinstance(payload.get("block_schedules"), list) else []
+        ai_guard = payload.get("ai_guard") if isinstance(payload.get("ai_guard"), dict) else {}
+
+        self.set_apps([str(x) for x in apps if isinstance(x, str)])
+        self.set_sites([str(x) for x in sites if isinstance(x, str)])
+        self.set_keywords([str(x) for x in keywords if isinstance(x, str)])
+
+        rules: list[dict[str, str | None]] = []
+        for r in block_schedules:
+            if not isinstance(r, dict):
+                continue
+            rules.append(
+                {
+                    "rule_type": str(r.get("rule_type") or ""),
+                    "days_csv": str(r.get("days_csv")) if r.get("days_csv") is not None else None,
+                    "start_time": str(r.get("start_time")) if r.get("start_time") is not None else None,
+                    "end_time": str(r.get("end_time")) if r.get("end_time") is not None else None,
+                    "start_datetime": str(r.get("start_datetime")) if r.get("start_datetime") is not None else None,
+                    "end_datetime": str(r.get("end_datetime")) if r.get("end_datetime") is not None else None,
+                }
+            )
+        self.set_block_schedules(rules)
+
+        enabled = bool(ai_guard.get("enabled")) if isinstance(ai_guard, dict) else False
+        provider = str(ai_guard.get("provider")) if isinstance(ai_guard.get("provider"), str) else None
+        model = str(ai_guard.get("model")) if isinstance(ai_guard.get("model"), str) else None
+        cats = ai_guard.get("blocked_categories") if isinstance(ai_guard.get("blocked_categories"), list) else []
+        cats_list = [str(x) for x in cats if isinstance(x, str)]
+        # key excluded by design
+        self.set_ai_guard_state(enabled=enabled, provider=provider, model=model, api_key_encrypted=None, blocked_categories=cats_list)
+
+    # Serialize config to JSON string.
+    def export_config_json(self) -> str:
+        """Return JSON string export of config."""
+        return json.dumps(self.export_config(), indent=2, ensure_ascii=False)
+
+    # Load config from JSON string.
+    def import_config_json(self, text: str) -> None:
+        """Parse JSON and import config."""
+        payload = json.loads(text)
+        if not isinstance(payload, dict):
+            raise ValueError("Invalid config JSON payload.")
+        self.import_config(payload)

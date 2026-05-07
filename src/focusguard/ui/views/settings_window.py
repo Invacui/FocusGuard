@@ -17,7 +17,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QFileDialog,
-    QGraphicsBlurEffect,
     QGridLayout,
     QHBoxLayout,
     QInputDialog,
@@ -29,7 +28,9 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QDialog,
     QDialogButtonBox,
+    QMenu,
     QPushButton,
+    QApplication,
     QStackedWidget,
     QTextEdit,
     QTimeEdit,
@@ -40,6 +41,7 @@ from PySide6.QtWidgets import (
 from focusguard.os_adapters.platform_detector import detect_platform
 from focusguard.paths import resolve_logo_path
 from focusguard.service.engine import FocusGuardEngine
+from focusguard.ai.providers import suggest_blocks, validate_key
 from focusguard.ui.presets import KEYWORD_PRESETS, SITE_PRESETS
 from focusguard.ui.viewmodels.settings_vm import SettingsViewModel
 
@@ -102,8 +104,8 @@ class SettingsWindow(QMainWindow):
         self.block_timer = QTimer(self)
         self.block_timer.timeout.connect(self._run_blocking_cycle)
 
+        # Use one custom title bar only (avoid native+custom double bars).
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Window)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setWindowTitle("FGuard")
         self.resize(1160, 760)
         self.setMinimumSize(980, 640)
@@ -118,9 +120,6 @@ class SettingsWindow(QMainWindow):
         shell_layout.setSpacing(0)
         surface = QWidget()
         surface.setObjectName("surface")
-        blur = QGraphicsBlurEffect()
-        blur.setBlurRadius(6.0)
-        surface.setGraphicsEffect(blur)
         surface_layout = QVBoxLayout(surface)
         surface_layout.setContentsMargins(0, 0, 0, 0)
         surface_layout.setSpacing(0)
@@ -138,9 +137,9 @@ class SettingsWindow(QMainWindow):
         """Provide full app QSS with custom controls and scrollbars."""
         return """
         * { font-family: "Inter", "Segoe UI"; color: #b7b7b7; }
-        QMainWindow, QWidget { background: transparent; }
+        QMainWindow, QWidget { background: #0b0b0b; }
         QWidget#surface {
-            background: rgba(13,13,13,216);
+            background: #0f0f0f;
             border: 1px solid rgba(255,255,255,0.08);
             border-radius: 12px;
         }
@@ -207,6 +206,21 @@ class SettingsWindow(QMainWindow):
             border-radius: 8px;
             color: #d1d1d1;
         }
+        QComboBox QAbstractItemView {
+            background: #161616;
+            color: #d1d1d1;
+            selection-background-color: #2a2a2a;
+            selection-color: #e5e5e5;
+            border: 1px solid rgba(255,255,255,0.08);
+        }
+        QMenu {
+            background: #161616;
+            color: #d1d1d1;
+            border: 1px solid rgba(255,255,255,0.10);
+        }
+        QMenu::item:selected {
+            background: #2a2a2a;
+        }
         QScrollBar:vertical {
             border: none;
             background: #121212;
@@ -241,13 +255,6 @@ class SettingsWindow(QMainWindow):
         row = QHBoxLayout(bar)
         row.setContentsMargins(12, 8, 12, 8)
         row.setSpacing(8)
-        close_dot = self._window_dot("#ff5f57", self.close)
-        min_dot = self._window_dot("#febc2e", self.showMinimized)
-        max_dot = self._window_dot("#28c840", self._toggle_maximize)
-        row.addWidget(close_dot)
-        row.addWidget(min_dot)
-        row.addWidget(max_dot)
-        row.addSpacing(8)
         logo = QLabel()
         logo.setFixedSize(20, 20)
         logo_path = resolve_logo_path()
@@ -256,17 +263,52 @@ class SettingsWindow(QMainWindow):
         row.addWidget(logo)
         row.addWidget(QLabel("FGuard", objectName="heading"))
         row.addStretch()
+        min_btn = QPushButton("—", objectName="ghostAction")
+        min_btn.setFixedHeight(26)
+        min_btn.setFixedWidth(34)
+        min_btn.clicked.connect(self.showMinimized)
+        max_btn = QPushButton("▢", objectName="ghostAction")
+        max_btn.setFixedHeight(26)
+        max_btn.setFixedWidth(34)
+        max_btn.clicked.connect(self._toggle_maximize)
         self.gear_btn = QPushButton()
         self.gear_btn.setObjectName("ghostAction")
         self.gear_btn.setFixedHeight(26)
         self.gear_btn.setFixedWidth(34)
-        self.gear_btn.setText("⋮")
-        self.gear_btn.clicked.connect(lambda: self._set_active_tab("account"))
+        self.gear_btn.setText("⚙")
+        self._install_title_menu()
+        close_btn = QPushButton("✕", objectName="ghostAction")
+        close_btn.setFixedHeight(26)
+        close_btn.setFixedWidth(34)
+        close_btn.clicked.connect(self.close)
+        row.addWidget(min_btn)
+        row.addWidget(max_btn)
         row.addWidget(self.gear_btn)
+        row.addWidget(close_btn)
         bar.mousePressEvent = self._title_mouse_press
         bar.mouseMoveEvent = self._title_mouse_move
         bar.mouseDoubleClickEvent = lambda _evt: self._toggle_maximize()
         return bar
+
+    def _install_title_menu(self) -> None:
+        """Attach Help/Account/Config actions to the titlebar menu button."""
+        menu = QMenu(self)
+        help_menu = menu.addMenu("Help")
+        account_menu = menu.addMenu("Account")
+        config_menu = menu.addMenu("Config")
+
+        action_account = account_menu.addAction("Account Settings")
+        action_account.triggered.connect(lambda: self._set_active_tab("account"))
+
+        action_help_recovery = help_menu.addAction("Recovery & Uninstall")
+        action_help_recovery.triggered.connect(self._show_recovery_doc)
+
+        action_export = config_menu.addAction("Export Config…")
+        action_import = config_menu.addAction("Import Config…")
+        action_export.triggered.connect(self._export_config)
+        action_import.triggered.connect(self._import_config)
+
+        self.gear_btn.setMenu(menu)
 
     # Open account settings dialog for password change.
     def _build_account_page(self) -> QWidget:
@@ -362,12 +404,14 @@ class SettingsWindow(QMainWindow):
         self.sites_page = self._build_rule_page("sites", "Add Website", "Pick Presets")
         self.keywords_page = self._build_rule_page("keywords", "Add Keyword", "Pick Presets")
         self.schedule_page = self._build_schedule_page()
+        self.magic_page = self._build_magic_page()
         self.account_page = self._build_account_page()
         self.logs_page = self._build_logs_page()
         self.content_stack.addWidget(self.apps_page)
         self.content_stack.addWidget(self.sites_page)
         self.content_stack.addWidget(self.keywords_page)
         self.content_stack.addWidget(self.schedule_page)
+        self.content_stack.addWidget(self.magic_page)
         self.content_stack.addWidget(self.account_page)
         self.content_stack.addWidget(self.logs_page)
         layout.addWidget(self.content_stack, 1)
@@ -396,7 +440,14 @@ class SettingsWindow(QMainWindow):
         row = QHBoxLayout()
         row.addStretch()
         self.tab_buttons: dict[str, QPushButton] = {}
-        tabs = [("apps", "Block Apps"), ("sites", "Block Websites"), ("keywords", "Block Keywords"), ("schedule", "Schedule"), ("logs", "Logs")]
+        tabs = [
+            ("apps", "Block Apps"),
+            ("sites", "Block Websites"),
+            ("keywords", "Block Keywords"),
+            ("schedule", "Schedule"),
+            ("magic", "🪄 AI Blocker"),
+            ("logs", "Logs"),
+        ]
         for idx, (key, text) in enumerate(tabs):
             btn = QPushButton(text)
             btn.setObjectName("tabPill")
@@ -531,6 +582,308 @@ class SettingsWindow(QMainWindow):
         wrapper.addWidget(card, 1)
         return page
 
+    def _build_magic_page(self) -> QWidget:
+        """Build AI Guard Magic tab."""
+        page = QWidget()
+        wrapper = QVBoxLayout(page)
+        wrapper.setContentsMargins(0, 0, 0, 0)
+
+        card = QWidget(objectName="innerCard")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 14, 14, 14)
+        layout.setSpacing(10)
+
+        layout.addWidget(QLabel("AI Guard / Magic", objectName="heading"))
+        layout.addWidget(QLabel("Disable Access using AI", objectName="labelMuted"))
+
+        top_row = QHBoxLayout()
+        self.ai_enabled = QCheckBox("Enable AI Blocker (locks manual editing)")
+        top_row.addWidget(self.ai_enabled)
+        top_row.addStretch()
+        layout.addLayout(top_row)
+
+        provider_row = QHBoxLayout()
+        self.ai_provider = QComboBox()
+        self.ai_provider.addItems(["openai", "anthropic", "gemini", "ollama"])
+        self.ai_model = QComboBox()
+        self.ai_model.setEditable(True)
+        self._refresh_ai_model_choices()
+        self.ai_key = QLineEdit()
+        self.ai_key.setPlaceholderText("Paste provider API key (encrypted locally)")
+        self.ai_key.setEchoMode(QLineEdit.EchoMode.Password)
+        self.ai_show_key = QCheckBox("Show")
+        self.ai_test_btn = QPushButton("Test Key", objectName="ghostAction")
+        provider_row.addWidget(QLabel("Provider:"))
+        provider_row.addWidget(self.ai_provider)
+        provider_row.addWidget(QLabel("Model:"))
+        provider_row.addWidget(self.ai_model)
+        provider_row.addWidget(self.ai_key, 1)
+        provider_row.addWidget(self.ai_show_key)
+        provider_row.addWidget(self.ai_test_btn)
+        layout.addLayout(provider_row)
+
+        cats_row = QHBoxLayout()
+        self.ai_category = QComboBox()
+        self.ai_category.addItems(["Mature Content", "Movies & Streaming", "Social Media", "Gaming"])
+        self.ai_add_category_btn = QPushButton("Add Category", objectName="ghostAction")
+        self.ai_clear_categories_btn = QPushButton("Clear Categories", objectName="ghostAction")
+        self.ai_remove_categories_btn = QPushButton("Remove Selected", objectName="ghostAction")
+        cats_row.addWidget(QLabel("Filter by category:"))
+        cats_row.addWidget(self.ai_category)
+        cats_row.addWidget(self.ai_add_category_btn)
+        cats_row.addWidget(self.ai_remove_categories_btn)
+        cats_row.addWidget(self.ai_clear_categories_btn)
+        cats_row.addStretch()
+        layout.addLayout(cats_row)
+
+        self.ai_categories_list = QListWidget()
+        self.ai_categories_list.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
+        layout.addWidget(self.ai_categories_list, 1)
+
+        action_row = QHBoxLayout()
+        self.ai_run_btn = QPushButton("Run AI Suggestion", objectName="primaryAction")
+        self.ai_apply_btn = QPushButton("Apply Selected", objectName="ghostAction")
+        self.ai_clear_btn = QPushButton("Clear Suggestions", objectName="ghostAction")
+        action_row.addWidget(self.ai_run_btn)
+        action_row.addWidget(self.ai_apply_btn)
+        action_row.addWidget(self.ai_clear_btn)
+        action_row.addStretch()
+        layout.addLayout(action_row)
+
+        self.ai_suggest_apps = QListWidget()
+        self.ai_suggest_sites = QListWidget()
+        self.ai_suggest_keywords = QListWidget()
+        self.ai_suggest_apps.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
+        self.ai_suggest_sites.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
+        self.ai_suggest_keywords.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
+        layout.addWidget(QLabel("Suggested Apps"))
+        layout.addWidget(self.ai_suggest_apps, 1)
+        layout.addWidget(QLabel("Suggested Sites"))
+        layout.addWidget(self.ai_suggest_sites, 1)
+        layout.addWidget(QLabel("Suggested Keywords"))
+        layout.addWidget(self.ai_suggest_keywords, 1)
+
+        wrapper.addWidget(card, 1)
+
+        self.ai_show_key.stateChanged.connect(self._toggle_ai_key_visibility)
+        self.ai_test_btn.clicked.connect(self._test_ai_key)
+        self.ai_add_category_btn.clicked.connect(self._add_ai_category)
+        self.ai_remove_categories_btn.clicked.connect(self._remove_selected_ai_categories)
+        self.ai_clear_categories_btn.clicked.connect(self._clear_ai_categories)
+        self.ai_enabled.stateChanged.connect(self._save_ai_state)
+        self.ai_provider.currentTextChanged.connect(self._save_ai_state)
+        self.ai_provider.currentTextChanged.connect(self._refresh_ai_model_choices)
+        self.ai_model.currentTextChanged.connect(self._save_ai_state)
+        self.ai_run_btn.clicked.connect(self._run_ai_suggestions)
+        self.ai_apply_btn.clicked.connect(self._apply_ai_suggestions)
+        self.ai_clear_btn.clicked.connect(self._clear_ai_suggestions)
+
+        return page
+
+    def _with_busy_cursor(self, fn):  # type: ignore[no-untyped-def]
+        """Run action with UI busy cursor and disabled buttons."""
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            self.ai_test_btn.setEnabled(False)
+            self.ai_run_btn.setEnabled(False)
+            self.ai_apply_btn.setEnabled(False)
+            self.ai_clear_btn.setEnabled(False)
+            QApplication.processEvents()
+            return fn()
+        finally:
+            self.ai_test_btn.setEnabled(True)
+            self.ai_run_btn.setEnabled(True)
+            self.ai_apply_btn.setEnabled(True)
+            self.ai_clear_btn.setEnabled(True)
+            QApplication.restoreOverrideCursor()
+
+    def _refresh_ai_model_choices(self) -> None:
+        """Update model choices based on provider."""
+        provider = (self.ai_provider.currentText() or "").lower().strip()
+        current = self.ai_model.currentText().strip() if hasattr(self, "ai_model") else ""
+        self.ai_model.blockSignals(True)
+        try:
+            self.ai_model.clear()
+            if provider == "openai":
+                self.ai_model.addItems(["gpt-5.4-mini", "gpt-5-mini", "gpt-4.1-mini"])
+            elif provider == "anthropic":
+                self.ai_model.addItems(["claude-3-5-sonnet-20241022", "claude-3-5-haiku-20241022"])
+            elif provider == "gemini":
+                self.ai_model.addItems(["gemini-2.5-flash", "gemini-2.5-pro", "gemini-1.5-flash"])
+            elif provider == "ollama":
+                self.ai_model.addItems(["llama3.1", "qwen2.5", "phi3:mini", "gemma3:1b"])
+            if current:
+                self.ai_model.setCurrentText(current)
+            elif self.ai_model.count() > 0:
+                self.ai_model.setCurrentIndex(0)
+        finally:
+            self.ai_model.blockSignals(False)
+
+    def _toggle_ai_key_visibility(self) -> None:
+        """Toggle AI key visibility."""
+        self.ai_key.setEchoMode(
+            QLineEdit.EchoMode.Normal if self.ai_show_key.isChecked() else QLineEdit.EchoMode.Password
+        )
+
+    def _add_ai_category(self) -> None:
+        """Add currently selected category into blocked category list."""
+        self._append_unique(self.ai_categories_list, self.ai_category.currentText())
+        self._save_ai_state()
+
+    def _remove_selected_ai_categories(self) -> None:
+        """Remove selected categories from blocked category list."""
+        self._remove_selected(self.ai_categories_list)
+        self._save_ai_state()
+
+    def _clear_ai_categories(self) -> None:
+        """Clear all selected categories."""
+        self.ai_categories_list.clear()
+        self._save_ai_state()
+
+    def _get_selected_ai_categories(self) -> list[str]:
+        """Return all selected AI categories from list."""
+        return [self.ai_categories_list.item(i).text() for i in range(self.ai_categories_list.count())]
+
+    def _save_ai_state(self) -> None:
+        """Persist AI settings and update locks."""
+        key_text = self.ai_key.text().strip()
+        self.vm.set_ai_guard_state(
+            enabled=self.ai_enabled.isChecked(),
+            provider=self.ai_provider.currentText(),
+            model=self.ai_model.currentText().strip() if hasattr(self, "ai_model") else None,
+            api_key_plaintext=key_text if key_text else None,
+            blocked_categories=self._get_selected_ai_categories(),
+        )
+        self._apply_edit_lock()
+
+    def _test_ai_key(self) -> None:
+        """Validate AI provider key and show user friendly result."""
+        provider = self.ai_provider.currentText()
+        key = self.ai_key.text().strip()
+        if provider != "ollama" and not key:
+            QMessageBox.warning(self, "AI Guard", "Enter an API key first.")
+            return
+        model = self.ai_model.currentText().strip() if hasattr(self, "ai_model") else None
+        result = self._with_busy_cursor(lambda: validate_key(provider, key, model=model))
+        if result.ok:
+            QMessageBox.information(self, "AI Guard", result.message)
+        else:
+            QMessageBox.warning(self, "AI Guard", result.message)
+
+    def _run_ai_suggestions(self) -> None:
+        """Call provider and populate suggestion lists."""
+        provider = self.ai_provider.currentText()
+        key = self.ai_key.text().strip()
+        if provider != "ollama" and not key:
+            QMessageBox.warning(self, "AI Guard", "Enter an API key first.")
+            return
+        model = self.ai_model.currentText().strip() if hasattr(self, "ai_model") else None
+        selected_categories = self._get_selected_ai_categories()
+        processes_last_24h = self.vm.repository.processes_seen_last_hours(24, limit=600)
+        context: dict[str, object] = {
+            "selected_categories": selected_categories,
+            "processes_seen_last_24h": processes_last_24h,
+            "running_processes_now": sorted({(p.info.get("name") or "").strip() for p in psutil.process_iter(["name"]) if (p.info.get("name") or "").strip()}),
+            "currently_blocked": {
+                "apps": self.vm.repository.get_active_apps(),
+                "sites": self.vm.repository.get_active_sites(),
+                "keywords": self.vm.repository.get_active_keywords(),
+            },
+            "recent_logs": [event for event, _ts in self.vm.repository.latest_logs(50)],
+            "process_history": [
+                {"timestamp": ts, "name": name, "pid": pid}
+                for ts, name, pid in self.vm.repository.latest_process_history(200)
+            ],
+        }
+        try:
+            suggestions = self._with_busy_cursor(lambda: suggest_blocks(provider, key, context, model=model))
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(self, "AI Guard", str(exc))
+            return
+
+        self.ai_suggest_apps.clear()
+        self.ai_suggest_sites.clear()
+        self.ai_suggest_keywords.clear()
+        for app in suggestions.apps:
+            item = QListWidgetItem(app)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.ai_suggest_apps.addItem(item)
+        for site in suggestions.sites:
+            item = QListWidgetItem(site)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.ai_suggest_sites.addItem(item)
+        for kw in suggestions.keywords:
+            item = QListWidgetItem(kw)
+            item.setCheckState(Qt.CheckState.Checked)
+            self.ai_suggest_keywords.addItem(item)
+
+    def _apply_ai_suggestions(self) -> None:
+        """Apply checked suggestions into main lists."""
+        for i in range(self.ai_suggest_apps.count()):
+            item = self.ai_suggest_apps.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                self._append_unique(self.apps_list, item.text())
+        for i in range(self.ai_suggest_sites.count()):
+            item = self.ai_suggest_sites.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                self._append_unique(self.sites_list, item.text())
+        for i in range(self.ai_suggest_keywords.count()):
+            item = self.ai_suggest_keywords.item(i)
+            if item.checkState() == Qt.CheckState.Checked:
+                self._append_unique(self.keywords_list, item.text())
+        self._update_empty_states()
+        self._save_apps()
+        self._save_sites()
+        self._save_keywords()
+
+    def _clear_ai_suggestions(self) -> None:
+        """Clear current AI suggestion lists."""
+        self.ai_suggest_apps.clear()
+        self.ai_suggest_sites.clear()
+        self.ai_suggest_keywords.clear()
+
+    def _show_recovery_doc(self) -> None:
+        """Show recovery/uninstall doc in a simple dialog."""
+        doc_path = Path(__file__).resolve().parents[3] / "md" / "recovery-and-uninstall.md"
+        if not doc_path.exists():
+            QMessageBox.information(self, "Help", "Doc not found.")
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Recovery & Uninstall")
+        dlg.resize(900, 600)
+        layout = QVBoxLayout(dlg)
+        text = QTextEdit()
+        text.setReadOnly(True)
+        text.setPlainText(doc_path.read_text(encoding="utf-8", errors="ignore"))
+        layout.addWidget(text, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+        buttons.accepted.connect(dlg.accept)
+        layout.addWidget(buttons)
+        dlg.exec()
+
+    def _export_config(self) -> None:
+        """Export JSON config to a file."""
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Export Config", str(Path.home() / "focusguard_config.json"), "JSON (*.json)"
+        )
+        if not file_path:
+            return
+        Path(file_path).write_text(self.vm.export_config_json(), encoding="utf-8")
+        QMessageBox.information(self, "Config", f"Exported to:\n{file_path}")
+
+    def _import_config(self) -> None:
+        """Import JSON config from a file."""
+        file_path, _ = QFileDialog.getOpenFileName(self, "Import Config", str(Path.home()), "JSON (*.json)")
+        if not file_path:
+            return
+        text = Path(file_path).read_text(encoding="utf-8", errors="ignore")
+        self.vm.import_config_json(text)
+        self.apps_list.clear()
+        self.sites_list.clear()
+        self.keywords_list.clear()
+        self._refresh_all()
+        QMessageBox.information(self, "Config", "Config imported.")
+
     # Build logs page card.
     def _build_logs_page(self) -> QWidget:
         """Create logs card view with refresh action."""
@@ -568,7 +921,7 @@ class SettingsWindow(QMainWindow):
     # Activate selected tab and refresh relevant content.
     def _set_active_tab(self, key: str) -> None:
         """Switch active tab button state and page index."""
-        indexes = {"apps": 0, "sites": 1, "keywords": 2, "schedule": 3, "account": 4, "logs": 5}
+        indexes = {"apps": 0, "sites": 1, "keywords": 2, "schedule": 3, "magic": 4, "account": 5, "logs": 6}
         for name, button in self.tab_buttons.items():
             button.setProperty("active", "true" if name == key else "false")
             button.style().unpolish(button)
@@ -819,6 +1172,7 @@ class SettingsWindow(QMainWindow):
         for keyword in self.vm.get_keywords_text().splitlines():
             self._append_unique(self.keywords_list, keyword)
         self._refresh_schedules()
+        self._refresh_ai_guard()
         self._refresh_logs()
         self._wire_handlers()
         self._update_empty_states()
@@ -949,7 +1303,12 @@ class SettingsWindow(QMainWindow):
     # Apply edit lock when service is running.
     def _apply_edit_lock(self) -> None:
         """Enable/disable editing controls based on service running state."""
-        locked = self.blocking_running
+        ai_locked = False
+        try:
+            ai_locked = bool(self.ai_enabled.isChecked())
+        except Exception:  # noqa: BLE001
+            ai_locked = False
+        locked = self.blocking_running or ai_locked
         for name in ("apps", "sites", "keywords"):
             getattr(self, f"{name}_input").setEnabled(not locked)
             getattr(self, f"{name}_primary_btn").setEnabled(not locked)
@@ -973,3 +1332,27 @@ class SettingsWindow(QMainWindow):
         self.schedule_end_dt.setEnabled(not locked)
         for cb in self.day_checks:
             cb.setEnabled(not locked)
+
+    def _refresh_ai_guard(self) -> None:
+        """Load AI Guard state into UI controls."""
+        state = self.vm.get_ai_guard_state()
+        enabled = bool(state.get("enabled"))
+        provider = state.get("provider")
+        model = state.get("model")
+        cats = state.get("blocked_categories") or []
+        self.ai_enabled.setChecked(enabled)
+        if isinstance(provider, str) and provider:
+            idx = self.ai_provider.findText(provider)
+            if idx >= 0:
+                self.ai_provider.setCurrentIndex(idx)
+        self._refresh_ai_model_choices()
+        if isinstance(model, str) and model and hasattr(self, "ai_model"):
+            self.ai_model.setCurrentText(model)
+        self.ai_categories_list.clear()
+        if isinstance(cats, list):
+            for c in cats:
+                if isinstance(c, str):
+                    self._append_unique(self.ai_categories_list, c)
+        key_plain = self.vm.get_ai_key_plaintext()
+        if key_plain:
+            self.ai_key.setText(key_plain)

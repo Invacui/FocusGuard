@@ -33,7 +33,7 @@ class LoginWindow(QMainWindow):
         self.setStyleSheet(
             "*{font-family:'Inter','Segoe UI';} QWidget{background:#0f0f0f;color:#d6d6d6;} "
             "QLineEdit{background:#181818;border:1px solid rgba(255,255,255,0.12);"
-            "border-radius:8px;padding:10px 12px;color:#f1f1f1;} "
+            "border-radius:8px;padding:10px 12px;color:#f1f1f1;min-height:10px; margin-bottom: 10px;} "
             "QPushButton{border-radius:8px;padding:10px 12px;} "
             "QPushButton#primary{background:#6366f1;border:none;color:white;} "
             "QPushButton#ghost{background:transparent;border:1px solid rgba(255,255,255,0.35);color:#e6e6e6;}"
@@ -128,6 +128,8 @@ class LoginWindow(QMainWindow):
             QMessageBox.information(self, "Account Created", "Account created. Please login.")
             self.password.clear()
             self.confirm.clear()
+            self._refresh_mode()
+            self.password.setFocus()
             return
 
         if self.vm.verify_user(user, pw):

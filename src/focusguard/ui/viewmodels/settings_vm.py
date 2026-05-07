@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from focusguard.db.repository import FocusRepository
+from focusguard.security.secrets_store import decrypt_bytes, encrypt_bytes
 
 
 class SettingsViewModel:
@@ -104,6 +105,50 @@ class SettingsViewModel:
     def clear_pat(self) -> None:
         """Clear PAT state."""
         self.repository.clear_pat()
+
+    # AI Guard state operations
+    def get_ai_guard_state(self) -> dict[str, object]:
+        """Return current AI Guard state."""
+        return self.repository.get_ai_guard_state()
+
+    def set_ai_guard_state(
+        self,
+        enabled: bool,
+        provider: str | None,
+        model: str | None,
+        api_key_plaintext: str | None,
+        blocked_categories: list[str],
+    ) -> None:
+        """Persist AI Guard settings with encrypted key."""
+        key_blob: bytes | None = None
+        if api_key_plaintext:
+            key_blob = encrypt_bytes(api_key_plaintext.encode("utf-8"))
+        self.repository.set_ai_guard_state(
+            enabled=enabled,
+            provider=provider,
+            model=model,
+            api_key_encrypted=key_blob,
+            blocked_categories=blocked_categories,
+        )
+
+    def get_ai_key_plaintext(self) -> str | None:
+        """Return decrypted AI key from storage when available."""
+        state = self.repository.get_ai_guard_state()
+        blob = state.get("api_key_encrypted")
+        if not blob:
+            return None
+        if isinstance(blob, bytes):
+            return decrypt_bytes(blob).decode("utf-8", errors="ignore")
+        return None
+
+    # Import/export config
+    def export_config_json(self) -> str:
+        """Return JSON export of current configuration."""
+        return self.repository.export_config_json()
+
+    def import_config_json(self, text: str) -> None:
+        """Import JSON config overwriting current rules."""
+        self.repository.import_config_json(text)
 
     # Persist keywords from multiline input.
     def save_keywords_text(self, value: str) -> None:
